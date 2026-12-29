@@ -1,80 +1,109 @@
 # Locally patched winit
 
-A git repository holding winit with one local change, consumed by the `old_systems`
-workspace through `[patch.crates-io]` in its `Cargo.toml`:
+Fork of [winit](https://github.com/rust-windowing/winit) carrying android joystick and
+gamepad support: a single commit on the `android_joystick` branch, based on the upstream
+`v0.30.13` tag.
 
-```toml
-winit = { path = "vendor/winit" }
+```
+139941fe  Experimental joystick support for android
+e9809ef5  (tag: v0.30.13) Winit version 0.30.13
 ```
 
-The repository keeps upstream and the local work separate so the diff stays reviewable:
+`git diff v0.30.13` is the whole local change: 39 lines in
+`src/platform_impl/android/mod.rs`, plus this file.
 
-| Commit | Contents |
-| --- | --- |
-| `Import winit 0.30.13 from crates.io` | Unmodified published crate, minus the registry files cargo adds (`.cargo-ok`, `.cargo_vcs_info.json`, `Cargo.lock`), plus `.gitignore`/`.gitattributes` |
-| `Forward Android joystick events to the activity` | The one local patch, described below |
+## How the workspace uses it
 
-`git diff HEAD~1` therefore shows only the local change. `.gitattributes` pins the tree to
-LF, which matters because winit is published that way and a `core.autocrlf=true` checkout
-would otherwise rewrite every file.
-
-## Why the patch is needed
-
-The NES emulator runs as an `android.app.NativeActivity`, so Android delivers *all* input
-events to the native input queue that winit owns, and winit has no gamepad or joystick support
-on Android:
-
-- joystick axis and hat motion events were turned into `WindowEvent::Touch`, so an attached
-  controller produced phantom touches instead of input
-- `KEYCODE_BUTTON_*` buttons were mapped to `Key::Unidentified` (see the "Gamepad events should
-  be exposed through a separate API, not keyboard events" comment in `keycodes.rs`) and dropped
-
-That leaves an app with no way to read a physical controller. Upstream winit is unchanged in
-0.30.13 and on current master.
-
-## The change
-
-In `src/platform_impl/android/mod.rs`, `EventLoop::handle_input_event` finishes joystick motion
-events and gamepad key events as `InputStatus::Unhandled`. Android forwards events the native
-side did not handle to the normal Java dispatch chain
-(`ViewRootImpl.NativePostImeInputStage::onFinishedInputEvent` and
-`ViewRootImpl.NativePreImeInputStage::onFinishedInputEvent` both `forward(q)`), where the
-activity reads them with the Android joystick APIs - `InputDevice`, `MotionEvent.getAxisValue()`
-and the `KEYCODE_BUTTON_*` key codes. See
-`../nes/rust/java/com/uglyoldbob/common/JoystickCapture.java` in the workspace.
-
-Touch, mouse and keyboard events are untouched, and as a side effect the patch removes the
-phantom touches a connected controller used to cause.
-
-## Updating winit
-
-Check whether upstream still lacks the feature before rebasing the patch onto a newer release:
-
-```sh
-cargo new /tmp/winitbump && cd /tmp/winitbump   # anything to populate a lockfile
-cargo update -p winit
-```
-
-To re-apply the patch to a new version, check the new source out over the import commit and
-replay the patch commit on top:
-
-```sh
-git checkout -b winit-0.31 $(git rev-list --max-parents=0 HEAD)   # the import commit
-# copy the new release's files in and commit them, then replay the patch commit on top
-```
-
-## Sharing this repository
-
-`Cargo.toml` points at this directory by path, so the workspace only builds where the directory
-exists - a fresh clone of `old_systems` or CI needs this repo too. Once pushed, the workspace
-can depend on it directly instead:
-
-```sh
-git remote add origin <your-fork-url>
-git push -u origin master
-```
+The `old_systems` workspace patches the crates.io build with this branch, in its root
+`Cargo.toml`:
 
 ```toml
 [patch.crates-io]
-winit = { git = "<your-fork-url>", branch = "master" }
+winit = { git = "https://github.com/uglyoldbob/winit", branch = "android_joystick" }
 ```
+
+This directory is a submodule pinned to the commit recorded in `Cargo.lock`, kept around for
+editing the patch. **It is not what gets compiled** - cargo builds the commit it fetches from this
+remote, so edits here have no effect on a build until they are pushed and pinned:
+
+```sh
+git push fork android_joystick
+cd ../.. && cargo update -p winit      # re-pins the commit in Cargo.lock
+git add Cargo.lock vendor/winit
+```
+
+`Cargo.lock` pins the exact commit, so pushes to `android_joystick` do not change anyone's
+build until they run `cargo update`.
+
+## Why the patch is needed
+
+The NES emulator runs as an `android.app.NativeActivity`, so Android delivers *every* input
+event to the native input queue that winit owns, and stock winit has no gamepad support on
+android:
+
+- joystick axis and hat motion events were converted into `WindowEvent::Touch`, so a
+  connected controller produced phantom touches instead of input
+- `KEYCODE_BUTTON_*` buttons were mapped to `Key::Unidentified` - see the "Gamepad events
+  should be exposed through a separate API, not keyboard events" comment in `keycodes.rs` -
+  and dropped
+
+Between them, an app on this stack has no way to reach a physical controller. Upstream winit
+is unchanged on 0.30.13 and on current master.
+
+## The change
+
+In `src/platform_impl/android/mod.rs`, `EventLoop::handle_input_event` finishes joystick class
+motion events and gamepad key events as `InputStatus::Unhandled` rather than consuming them.
+
+Android forwards events that native code did not handle into the ordinary java dispatch chain
+(`ViewRootImpl.NativePostImeInputStage::onFinishedInputEvent` and
+`ViewRootImpl.NativePreImeInputStage::onFinishedInputEvent` both `forward(q)`), where the app
+reads them with the android joystick apis: `InputDevice`, `MotionEvent.getAxisValue()` and the
+`KEYCODE_BUTTON_*` codes.
+
+Gamepad buttons are recognised by key code (`96..=110`, `188..=203`). Directional keys count
+only when the device reports `Source::Gamepad`, so a keyboard or tv remote keeps navigating
+the user interface instead of driving the emulated console.
+
+Touch, mouse and keyboard events are untouched, so existing input behaves exactly as before.
+As a side effect the patch removes the phantom touches a connected controller used to cause.
+
+The patch adds no winit api. The consuming app depends only on those events being forwarded,
+so this branch should stay a minimal diff to ease rebasing.
+
+## The app side
+
+Paths relative to the `old_systems` workspace root:
+
+| File | Role |
+| --- | --- |
+| `nes/rust/java/com/uglyoldbob/common/JoystickCapture.java` | Reads the controller with the android apis, forwards device/axis/button state over jni |
+| `nes/rust/src/joystick.rs` | Maps raw state onto nes buttons (deadzones, hat, per-device button diffing), unit tested |
+| `nes/rust/src/lib.rs` | The `nativeJoystick*` jni entry points |
+| `nes/rust/src/windows/main.rs` | Applies controller state each frame |
+
+## Updating winit
+
+First check whether upstream grew the feature - if it has, the patch and possibly this whole
+repository can go away:
+
+```sh
+git fetch origin --tags
+git grep -in "joystick\|gamepad" origin/master -- 'src/platform_impl/android' 'winit-android'
+```
+
+An empty result means upstream still has nothing, and the patch is still needed.
+
+To re-apply the patch on a newer release, branch from the new tag and replay the commit:
+
+```sh
+git checkout -b winit-<new> <new-tag>
+git cherry-pick 139941fe
+```
+
+Expect a conflict near the top of `handle_input_event`. The android backend moved out of
+`src/platform_impl/android` into its own crate on current master, so past that reorganisation
+the same edit has to be re-applied in `winit-android/src/event_loop.rs` instead.
+
+Note that depending on winit from git also pulls its in-repo `dpi` instead of the crates.io
+release, which shows up in `Cargo.lock`.
