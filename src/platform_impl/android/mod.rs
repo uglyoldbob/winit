@@ -372,6 +372,45 @@ impl<T: 'static> EventLoop<T> {
         F: FnMut(event::Event<T>, &RootAEL),
     {
         let mut input_status = InputStatus::Handled;
+
+        // LOCAL PATCH (see LOCAL_CHANGES.md): an `android.app.NativeActivity` receives *all*
+        // of its input through the native input queue, so without this the joystick motion
+        // events below would be reinterpreted as touch events and gamepad buttons would arrive
+        // as unidentified keys, making physical controllers unusable.
+        //
+        // Finishing those events as unhandled makes the framework forward them on to the
+        // regular Java dispatch chain (`ViewRootImpl.NativePostImeInputStage` and
+        // `ViewRootImpl.NativePreImeInputStage` finish unhandled events by forwarding them),
+        // where the activity can read them with the Android joystick APIs.
+        match event {
+            InputEvent::MotionEvent(motion_event) if motion_event.source().is_joystick_class() => {
+                trace!("Passing joystick motion event on to the activity");
+                return InputStatus::Unhandled;
+            },
+            InputEvent::KeyEvent(key_event) if is_gamepad_key(key_event) => {
+                trace!("Passing gamepad key event on to the activity");
+                return InputStatus::Unhandled;
+            },
+            _ => {},
+        }
+
+        // LOCAL PATCH: gamepad key events, identified by their Android key code. `Keycode` is
+        // a runtime extensible enum, so the codes are compared numerically:
+        //   96..=110   KEYCODE_BUTTON_A .. KEYCODE_BUTTON_MODE
+        //   188..=203  KEYCODE_BUTTON_1 .. KEYCODE_BUTTON_16
+        // Directional keys only count when the device reports itself as a gamepad so that
+        // keyboard and remote d-pad navigation keep working as before.
+        fn is_gamepad_key(key_event: &android_activity::input::KeyEvent<'_>) -> bool {
+            let code: u32 = key_event.key_code().into();
+            if (96..=110).contains(&code) || (188..=203).contains(&code) {
+                return true;
+            }
+            //   19..=23    KEYCODE_DPAD_UP .. KEYCODE_DPAD_CENTER
+            //   268..=271  KEYCODE_DPAD_UP_LEFT .. KEYCODE_DPAD_DOWN_RIGHT
+            matches!(code, 19..=23 | 268..=271)
+                && key_event.source() == android_activity::input::Source::Gamepad
+        }
+
         match event {
             InputEvent::MotionEvent(motion_event) => {
                 let window_id = window::WindowId(WindowId);
